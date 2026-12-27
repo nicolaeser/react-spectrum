@@ -18,9 +18,11 @@ import {
   getActiveElement,
   getEventTarget,
   getParentElement,
+  getParentNode,
   nodeContains
 } from '../utils/shadowdom/DOMFunctions';
 import {getInteractionModality, Modality} from '../interactions/useFocusVisible';
+import {getOverlayLayers, isInOverlayLayer, isInPointerLayer} from '../utils/overlayLayers';
 import {getOwnerDocument, getOwnerWindow} from '../utils/domHelpers';
 import {isAndroid, isChrome} from '../utils/platform';
 import {isFocusable, isTabbable} from '../utils/isFocusable';
@@ -366,6 +368,61 @@ function useFocusContainment(scopeRef: RefObject<Element[] | null>, contain?: bo
 
     const ownerDocument = getOwnerDocument(scope ? scope[0] : undefined);
 
+    // Native Tab can enter iframes and closed shadow roots. Bound it at the document
+    // edges since layers can also be siblings of the body or observe its children.
+    let guards: HTMLElement[] = [];
+    let enteringLayer = false;
+    let guardDocument = () => {
+      let root = ownerDocument.documentElement;
+      if (!guards.length) {
+        guards = [0, 1].map(() => {
+          let guard = ownerDocument.createElement('span');
+          guard.tabIndex = 0;
+          guard.dataset.reactAriaTopLayer = '';
+          guard.style.cssText = 'position:fixed;opacity:0;pointer-events:none';
+          return guard;
+        });
+      }
+      if (root.firstChild !== guards[0]) root.prepend(guards[0]);
+      if (root.lastChild !== guards[1]) root.append(guards[1]);
+    };
+
+    // A focused iframe may disappear or become inert without firing focusout.
+    // Watch only the focused branch while the user is in a layer.
+    let observer: MutationObserver | undefined;
+    let onLayerBlur = () => onBlur();
+    let removeGuards = () => {
+      guards.forEach(guard => guard.remove());
+      guards = [];
+    };
+    let observeLayerFocus = (target: Element) => {
+      // Only a frame can handle Tab without a keydown in the containing document.
+      if (target.localName === 'iframe' || !isTabbable(target)) {
+        guardDocument();
+      } else {
+        removeGuards();
+      }
+      observer ??= new (getOwnerWindow(ownerDocument).MutationObserver)(onLayerBlur);
+      observer.disconnect();
+      for (
+        let node: Node | null = target;
+        node && node !== ownerDocument;
+        node = getParentNode(node)
+      ) {
+        observer.observe(node, {
+          childList: true,
+          attributeFilter: ['class', 'style', 'hidden', 'inert']
+        });
+      }
+      ownerDocument.addEventListener('focusout', onLayerBlur, true);
+    };
+    let stopObservingLayer = () => {
+      observer?.disconnect();
+      observer = undefined;
+      ownerDocument.removeEventListener('focusout', onLayerBlur, true);
+      removeGuards();
+    };
+
     // Handle the Tab key to contain focus within the scope
     let onKeyDown = e => {
       if (
@@ -381,24 +438,67 @@ function useFocusContainment(scopeRef: RefObject<Element[] | null>, contain?: bo
 
       let focusedElement = getActiveElement(ownerDocument);
       let scope = scopeRef.current;
-      if (!scope || !isElementInScope(focusedElement, scope)) {
+      if (!scope || !focusedElement) {
         return;
       }
 
-      let scopeRoot = getScopeRoot(scope);
-      let walker = getFocusableTreeWalker(scopeRoot, {tabbable: true}, scope);
-      if (!focusedElement) {
+      let layers = getOverlayLayers(ownerDocument, scope);
+      if (layers && e.defaultPrevented) {
         return;
       }
+
+      let inLayer = layers && isInOverlayLayer(focusedElement);
+      if (!inLayer && !isElementInScope(focusedElement, scope)) {
+        return;
+      }
+      if (inLayer && 'inert' in ownerDocument.body) {
+        guardDocument();
+        return;
+      }
+
+      let scopeRoot = layers ? ownerDocument.documentElement : getScopeRoot(scope);
+      let walker = getFocusableTreeWalker(
+        scopeRoot,
+        {tabbable: true},
+        layers ? [...scope, ...layers] : scope
+      );
       walker.currentNode = focusedElement;
       let nextElement = (
         e.shiftKey ? walker.previousNode() : walker.nextNode()
       ) as FocusableElement;
+      if (
+        layers &&
+        'inert' in ownerDocument.body &&
+        (!nextElement || isInOverlayLayer(nextElement))
+      ) {
+        guardDocument();
+        // Start at the opposite edge when every layer is behind us in tab order.
+        let direction = e.shiftKey
+          ? Node.DOCUMENT_POSITION_PRECEDING
+          : Node.DOCUMENT_POSITION_FOLLOWING;
+        if (
+          ![...layers].some(
+            layer => ownerDocument.activeElement!.compareDocumentPosition(layer) & direction
+          )
+        ) {
+          enteringLayer = true;
+          guards[e.shiftKey ? 1 : 0].focus({preventScroll: true});
+          enteringLayer = false;
+        }
+        return;
+      }
       if (!nextElement) {
-        walker.currentNode = e.shiftKey
-          ? scope[scope.length - 1].nextElementSibling!
-          : scope[0].previousElementSibling!;
-        nextElement = (e.shiftKey ? walker.previousNode() : walker.nextNode()) as FocusableElement;
+        if (layers) {
+          walker.currentNode = scopeRoot;
+          nextElement = (e.shiftKey ? last(walker) : walker.nextNode()) as FocusableElement;
+        } else {
+          walker.currentNode = e.shiftKey
+            ? scope[scope.length - 1].nextElementSibling!
+            : scope[0].previousElementSibling!;
+          nextElement = (
+            e.shiftKey ? walker.previousNode() : walker.nextNode()
+          ) as FocusableElement;
+        }
       }
 
       e.preventDefault();
@@ -416,37 +516,82 @@ function useFocusContainment(scopeRef: RefObject<Element[] | null>, contain?: bo
       }
     };
 
+    // The next control in a closed shadow root can't be inspected, and may be covered.
+    // Handle Tab before the root can, since it could stop the event from reaching the document.
+    let onPointerLayerKeyDown = (e: KeyboardEvent) => {
+      let scope = scopeRef.current;
+      let focusedElement = getActiveElement(ownerDocument);
+      if (
+        e.key === 'Tab' &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.isComposing &&
+        scope?.length &&
+        focusedElement &&
+        shouldContainFocus(scopeRef) &&
+        isInPointerLayer(focusedElement, scope)
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        let node = focusedNode.current;
+        focusElement(node?.isConnected && isFocusable(node) ? node : getFirstInScope(scope));
+      }
+    };
+
     let onFocus: EventListener = e => {
+      let target = getEventTarget(e) as FocusableElement;
+      let guard = guards.indexOf(target as HTMLElement);
+      if (guard >= 0) {
+        let scope = scopeRef.current;
+        if (!enteringLayer && scope?.length && shouldContainFocus(scopeRef)) {
+          let layers = getOverlayLayers(ownerDocument, scope);
+          let walker = getFocusableTreeWalker(ownerDocument.documentElement, {tabbable: true}, [
+            ...scope,
+            ...(layers ?? [])
+          ]);
+          walker.currentNode = guards[1 - guard];
+          let next = guard ? walker.nextNode() : walker.previousNode();
+          focusElement((next as FocusableElement | null) ?? getFirstInScope(scope));
+        }
+        return;
+      }
+      if (shouldContainFocus(scopeRef) && isInOverlayLayer(target, scopeRef.current)) {
+        // A newly mounted child overlay may still look like a layer until its effects run.
+        onBlur();
+        return;
+      }
+      if (guards.length || observer) stopObservingLayer();
+
       // If focusing an element in a child scope of the currently active scope, the child becomes active.
       // Moving out of the active scope to an ancestor is not allowed.
       if (
         (!activeScope || isAncestorScope(activeScope, scopeRef)) &&
-        isElementInScope(getEventTarget(e) as Element, scopeRef.current)
+        isElementInScope(target, scopeRef.current)
       ) {
         activeScope = scopeRef;
-        focusedNode.current = getEventTarget(e) as FocusableElement;
-      } else if (
-        shouldContainFocus(scopeRef) &&
-        !isElementInChildScope(getEventTarget(e) as Element, scopeRef)
-      ) {
+        focusedNode.current = target;
+      } else if (shouldContainFocus(scopeRef) && !isElementInChildScope(target, scopeRef)) {
         // If a focus event occurs outside the active scope (e.g. user tabs from browser location bar),
         // restore focus to the previously focused node or the first tabbable element in the active scope.
-        if (focusedNode.current) {
+        // It may have been in a child scope that has since closed.
+        if (focusedNode.current?.isConnected) {
           focusElement(focusedNode.current);
-        } else if (activeScope && activeScope.current) {
+        } else if (activeScope?.current) {
           focusFirstInScope(activeScope.current);
         }
       } else if (shouldContainFocus(scopeRef)) {
-        focusedNode.current = getEventTarget(e) as FocusableElement;
+        focusedNode.current = target;
       }
     };
 
-    let onBlur: EventListener = e => {
+    let onBlur = (e?: Event) => {
+      let target = e ? (getEventTarget(e) as FocusableElement) : focusedNode.current;
       // Firefox doesn't shift focus back to the Dialog properly without this
       if (raf.current) {
         cancelAnimationFrame(raf.current);
       }
       raf.current = requestAnimationFrame(() => {
+        raf.current = undefined;
         // Patches infinite focus coersion loop for Android Talkback where the user isn't able to move the virtual cursor
         // if within a containing focus scope. Bug filed against Chrome: https://issuetracker.google.com/issues/384844019.
         // Note that this means focus can leave focus containing modals due to this, but it is isolated to Chrome Talkback.
@@ -456,15 +601,17 @@ function useFocusContainment(scopeRef: RefObject<Element[] | null>, contain?: bo
 
         // Use document.activeElement instead of e.relatedTarget so we can tell if user clicked into iframe
         let activeElement = getActiveElement(ownerDocument);
-        if (
+        if (!activeElement || !shouldContainFocus(scopeRef)) return;
+        let inLayer = isInOverlayLayer(activeElement, scopeRef.current);
+        if (inLayer && (activeElement.localName !== 'iframe' || isFocusable(activeElement))) {
+          // Clicking into an iframe doesn't fire focusin in this document.
+          observeLayerFocus(activeElement);
+        } else if (
           !shouldSkipFocusRestore &&
-          activeElement &&
-          shouldContainFocus(scopeRef) &&
-          !isElementInChildScope(activeElement, scopeRef)
+          (inLayer || !isElementInChildScope(activeElement, scopeRef))
         ) {
           activeScope = scopeRef;
-          let target = getEventTarget(e) as FocusableElement;
-          if (target && target.isConnected) {
+          if (target?.isConnected && (!observer || isFocusable(target))) {
             focusedNode.current = target;
             focusElement(focusedNode.current);
           } else if (activeScope.current) {
@@ -474,11 +621,22 @@ function useFocusContainment(scopeRef: RefObject<Element[] | null>, contain?: bo
       });
     };
 
+    let node = focusScopeTree.getTreeNode(scopeRef)!;
+    node.onLayerFocus = onLayerBlur;
+    let ownerWindow = getOwnerWindow(ownerDocument);
+    ownerWindow.addEventListener('keydown', onPointerLayerKeyDown, true);
     ownerDocument.addEventListener('keydown', onKeyDown, false);
     ownerDocument.addEventListener('focusin', onFocus, false);
     scope?.forEach(element => element.addEventListener('focusin', onFocus, false));
     scope?.forEach(element => element.addEventListener('focusout', onBlur, false));
     return () => {
+      // If a nested scope closes while a layer has focus, the parent won't get a focus event.
+      if (guards.length || observer) {
+        stopObservingLayer();
+        node.parent?.onLayerFocus?.();
+      }
+      node.onLayerFocus = undefined;
+      ownerWindow.removeEventListener('keydown', onPointerLayerKeyDown, true);
       ownerDocument.removeEventListener('keydown', onKeyDown, false);
       ownerDocument.removeEventListener('focusin', onFocus, false);
       scope?.forEach(element => element.removeEventListener('focusin', onFocus, false));
@@ -511,7 +669,7 @@ function isElementInScope(element?: Element | null, scope?: Element[] | null) {
   return scope.some(node => nodeContains(node, element));
 }
 
-function isElementInChildScope(element: Element, scope: ScopeRef = null) {
+function isElementInChildScope(element: Element, scope: ScopeRef = null, includeLayers = true) {
   // If the element is within a top layer element (e.g. toasts), always allow moving focus there.
   if (element instanceof Element && element.closest('[data-react-aria-top-layer]')) {
     return true;
@@ -525,12 +683,12 @@ function isElementInChildScope(element: Element, scope: ScopeRef = null) {
     }
   }
 
-  return false;
+  return includeLayers && !!element && isInOverlayLayer(element, scope?.current);
 }
 
 /** @private */
 export function isElementInChildOfActiveScope(element: Element): boolean {
-  return isElementInChildScope(element, activeScope);
+  return isElementInChildScope(element, activeScope, false);
 }
 
 function isAncestorScope(ancestor: ScopeRef, scope: ScopeRef) {
@@ -921,6 +1079,14 @@ export function getFocusableTreeWalker(
         return NodeFilter.FILTER_REJECT;
       }
 
+      // Prune unrelated branches before checking visibility, especially when
+      // a scope and its layers only share the document body as an ancestor.
+      if (scope && root === doc.documentElement && !isElementInScope(node as Element, scope)) {
+        return scope.some(element => nodeContains(node, element))
+          ? NodeFilter.FILTER_SKIP
+          : NodeFilter.FILTER_REJECT;
+      }
+
       if (
         opts?.tabbable &&
         (node as Element).tagName === 'INPUT' &&
@@ -942,7 +1108,7 @@ export function getFocusableTreeWalker(
 
       if (
         filter(node as Element) &&
-        (!scope || isElementInScope(node as Element, scope)) &&
+        (!scope || root === doc.documentElement || isElementInScope(node as Element, scope)) &&
         (!opts?.accept || opts.accept(node as Element))
       ) {
         return NodeFilter.FILTER_ACCEPT;
@@ -1168,6 +1334,7 @@ class TreeNode {
   public parent?: TreeNode;
   public children: Set<TreeNode> = new Set();
   public contain = false;
+  public onLayerFocus?: () => void;
 
   constructor(props: {scopeRef: ScopeRef}) {
     this.scopeRef = props.scopeRef;

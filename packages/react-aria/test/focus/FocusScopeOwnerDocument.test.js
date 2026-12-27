@@ -13,7 +13,10 @@
 import {act, fireEvent, pointerMap, render, waitFor} from '@react-spectrum/test-utils-internal';
 import {createPortal} from 'react-dom';
 import {FocusScope, useFocusManager} from '../../src/focus/FocusScope';
-import React from 'react';
+import {Overlay} from '../../src/overlays/Overlay';
+import React, {useRef} from 'react';
+import {useModalOverlay} from '../../src/overlays/useModalOverlay';
+import {useOverlayTriggerState} from 'react-stately/useOverlayTriggerState';
 import userEvent from '@testing-library/user-event';
 
 describe('FocusScope', function () {
@@ -136,6 +139,50 @@ describe('FocusScope', function () {
       });
 
       expect(iframeDocument.activeElement).toBe(input2);
+    });
+
+    it('only allows focus to leave a modal for layers above it in its own document', async function () {
+      function Modal() {
+        let ref = useRef(null);
+        let state = useOverlayTriggerState({isOpen: true});
+        let {modalProps} = useModalOverlay({}, state, ref);
+        return (
+          <Overlay shouldContainFocus portalContainer={iframeRoot}>
+            <div {...modalProps} ref={ref} style={{position: 'fixed', zIndex: 10}}>
+              <input data-testid="modal" />
+            </div>
+          </Overlay>
+        );
+      }
+
+      const iframeDocument = iframe.contentWindow.document;
+      let [below, above] = [5, 20].map(zIndex => {
+        let layer = iframeDocument.createElement('div');
+        layer.style.cssText = `position: fixed; z-index: ${zIndex}`;
+        let input = iframeDocument.createElement('input');
+        layer.appendChild(input);
+        iframeDocument.body.appendChild(layer);
+        return input;
+      });
+
+      render(<Modal />);
+      const input = iframeDocument.querySelector('input[data-testid="modal"]');
+      act(() => input.focus());
+
+      act(() => {
+        above.focus();
+        jest.runAllTimers();
+      });
+      expect(iframeDocument.activeElement).toBe(above);
+
+      act(() => {
+        input.focus();
+        below.focus();
+        jest.runAllTimers();
+      });
+      expect(iframeDocument.activeElement).toBe(input);
+      expect(below.closest('[aria-hidden=true]')).not.toBeNull();
+      expect(above.closest('[aria-hidden=true]')).toBeNull();
     });
   });
 

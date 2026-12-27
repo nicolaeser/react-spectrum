@@ -10,10 +10,10 @@
  * governing permissions and limitations under the License.
  */
 
-import {ariaHideOutside, keepVisible} from './ariaHideOutside';
 import {AriaPositionProps, PlacementAxis, useOverlayPosition} from './useOverlayPosition';
 import {DOMAttributes, RefObject} from '@react-types/shared';
 import {FocusWithinProps, useFocusWithin} from '../interactions/useFocusWithin';
+import {hideOutsideOverlay, keepVisible} from './ariaHideOutside';
 import {mergeProps} from '../utils/mergeProps';
 import {OverlayTriggerState} from 'react-stately/useOverlayTriggerState';
 import {useEffect} from 'react';
@@ -134,7 +134,7 @@ export function usePopover(props: AriaPopoverProps, state: OverlayTriggerState):
       if (isNonModal) {
         return keepVisible(groupRef?.current ?? popoverRef.current);
       } else {
-        return ariaHideOutside([groupRef?.current ?? popoverRef.current], {shouldUseInert: true});
+        return hideOutsideOverlay(popoverRef.current, groupRef?.current ?? popoverRef.current);
       }
     }
   }, [isNonModal, state.isOpen, popoverRef, groupRef]);

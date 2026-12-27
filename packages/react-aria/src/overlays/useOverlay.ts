@@ -13,6 +13,7 @@
 import {DOMAttributes, RefObject} from '@react-types/shared';
 import {getEventTarget} from '../utils/shadowdom/DOMFunctions';
 import {isElementInChildOfActiveScope} from '../focus/FocusScope';
+import {isInOverlayLayer} from '../utils/overlayLayers';
 import {useEffect, useRef} from 'react';
 import {useFocusWithin} from '../interactions/useFocusWithin';
 import {useInteractOutside} from '../interactions/useInteractOutside';
@@ -97,13 +98,20 @@ export function useOverlay(props: AriaOverlayProps, ref: RefObject<Element | nul
     }
   };
 
+  // The ref may wrap the active overlay or belong to a dropdown inside it.
+  let isInForegroundLayer = (target: Element) =>
+    ref.current && isInOverlayLayer(target, [ref.current]);
+
   let onInteractOutsideStart = (e: PointerEvent) => {
+    let target = getEventTarget(e) as Element;
+    if (isInForegroundLayer(target)) {
+      lastVisibleOverlay.current = undefined;
+      return;
+    }
+
     const topMostOverlay = visibleOverlays[visibleOverlays.length - 1];
     lastVisibleOverlay.current = topMostOverlay;
-    if (
-      !shouldCloseOnInteractOutside ||
-      shouldCloseOnInteractOutside(getEventTarget(e) as Element)
-    ) {
+    if (!shouldCloseOnInteractOutside || shouldCloseOnInteractOutside(target)) {
       if (topMostOverlay === ref) {
         e.stopPropagation();
       }
@@ -111,9 +119,11 @@ export function useOverlay(props: AriaOverlayProps, ref: RefObject<Element | nul
   };
 
   let onInteractOutside = (e: PointerEvent) => {
+    let target = getEventTarget(e) as Element;
     if (
-      !shouldCloseOnInteractOutside ||
-      shouldCloseOnInteractOutside(getEventTarget(e) as Element)
+      lastVisibleOverlay.current &&
+      !isInForegroundLayer(target) &&
+      (!shouldCloseOnInteractOutside || shouldCloseOnInteractOutside(target))
     ) {
       if (visibleOverlays[visibleOverlays.length - 1] === ref) {
         e.stopPropagation();
@@ -153,11 +163,12 @@ export function useOverlay(props: AriaOverlayProps, ref: RefObject<Element | nul
       // Clicking on the body to close the overlay should already be handled by useInteractOutside.
       // https://github.com/adobe/react-spectrum/issues/4130
       // https://github.com/adobe/react-spectrum/issues/4922
-      //
-      // If focus is moving into a child focus scope (e.g. menu inside a dialog),
-      // do not close the outer overlay. At this point, the active scope should
-      // still be the outer overlay, since blur events run before focus.
-      if (!e.relatedTarget || isElementInChildOfActiveScope(e.relatedTarget)) {
+      if (!e.relatedTarget) {
+        return;
+      }
+
+      // Blur runs before focus, so the active scope still includes child scopes.
+      if (isInForegroundLayer(e.relatedTarget) || isElementInChildOfActiveScope(e.relatedTarget)) {
         return;
       }
 

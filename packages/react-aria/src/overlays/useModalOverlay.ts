@@ -10,9 +10,9 @@
  * governing permissions and limitations under the License.
  */
 
-import {ariaHideOutside, keepVisible} from './ariaHideOutside';
 import {AriaOverlayProps, useOverlay} from './useOverlay';
 import {DOMAttributes, RefObject} from '@react-types/shared';
+import {hideOutsideOverlay, keepVisible} from './ariaHideOutside';
 import {mergeProps} from '../utils/mergeProps';
 import {OverlayTriggerState} from 'react-stately/useOverlayTriggerState';
 import {useEffect} from 'react';
@@ -89,7 +89,7 @@ export function useModalOverlay(
         // Prevent a parent modal from hiding this one while it is entering.
         return keepVisible(ref.current);
       }
-      return ariaHideOutside([ref.current], {shouldUseInert: true});
+      return hideOutsideOverlay(ref.current);
     }
   }, [state.isOpen, isEntering, ref]);
 

@@ -10,8 +10,9 @@
  * governing permissions and limitations under the License.
  */
 
-import {act, fireEvent, pointerMap, render} from '@react-spectrum/test-utils-internal';
+import {act, fireEvent, pointerMap, render, waitFor} from '@react-spectrum/test-utils-internal';
 import {Button} from '../src/Button';
+import {createPortal} from 'react-dom';
 import {Dialog, DialogTrigger} from '../src/Dialog';
 import {ListBox, ListBoxItem} from '../src/ListBox';
 import {OverlayArrow} from '../src/OverlayArrow';
@@ -129,6 +130,38 @@ describe('Popover', () => {
     act(() => jest.runAllTimers());
 
     expect(button).toHaveFocus();
+  });
+
+  it.each([
+    ['a higher stacking layer', {style: {position: 'fixed', zIndex: 20}}],
+    ['an explicit top layer', {'data-react-aria-top-layer': ''}]
+  ])('allows focus in %s added while open', async (_, layerProps) => {
+    let {getByRole, queryByRole} = render(<TestPopover style={{zIndex: 10}} />);
+    await user.click(getByRole('button'));
+    let dialog = getByRole('dialog');
+    expect(dialog).toHaveFocus();
+
+    render(
+      createPortal(
+        <>
+          <button style={{position: 'fixed', zIndex: 5}}>Background</button>
+          <div {...layerProps}>
+            <button>Suggestion</button>
+          </div>
+        </>,
+        document.body
+      )
+    );
+    await waitFor(() => expect(queryByRole('button', {name: 'Background'})).toBeNull());
+    let suggestion = getByRole('button', {name: 'Suggestion'});
+    await user.click(suggestion);
+    act(() => jest.runAllTimers());
+    expect(suggestion).toHaveFocus();
+    expect(dialog).toBeInTheDocument();
+
+    await user.click(document.body);
+    expect(dialog).not.toBeInTheDocument();
+    expect(getByRole('button', {name: 'Background'})).toBeInTheDocument();
   });
 
   it('should support render props', async () => {
